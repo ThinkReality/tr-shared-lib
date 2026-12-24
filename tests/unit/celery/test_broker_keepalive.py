@@ -35,7 +35,13 @@ LOG = {"log_level": "INFO", "log_format": "text"}
 
 @pytest.fixture
 def app():
-    return create_celery_app("svc", BROKER, BACKEND, "svc_tasks", **LOG)
+    return create_celery_app(
+        service_name="svc",
+        broker_url=BROKER,
+        result_backend=BACKEND,
+        default_queue="svc_tasks",
+        **LOG,
+    )
 
 
 class TestTheBrokerSocketIsKeptAlive:
@@ -121,10 +127,10 @@ class TestCallerOptionsMergeRatherThanReplace:
         """`conf.update` swaps the whole dict. Without merging, a service adding
         one unrelated option would silently reopen the exact failure above."""
         app = create_celery_app(
-            "svc",
-            BROKER,
-            BACKEND,
-            "svc_tasks",
+            service_name="svc",
+            broker_url=BROKER,
+            result_backend=BACKEND,
+            default_queue="svc_tasks",
             **LOG,
             extra_config={"broker_transport_options": {"visibility_timeout": 3600}},
         )
@@ -135,10 +141,10 @@ class TestCallerOptionsMergeRatherThanReplace:
 
     def test_a_caller_may_still_override_deliberately(self) -> None:
         app = create_celery_app(
-            "svc",
-            BROKER,
-            BACKEND,
-            "svc_tasks",
+            service_name="svc",
+            broker_url=BROKER,
+            result_backend=BACKEND,
+            default_queue="svc_tasks",
             **LOG,
             extra_config={"broker_transport_options": {"socket_keepalive": False}},
         )
@@ -146,10 +152,10 @@ class TestCallerOptionsMergeRatherThanReplace:
 
     def test_unrelated_extra_config_is_untouched(self) -> None:
         app = create_celery_app(
-            "svc",
-            BROKER,
-            BACKEND,
-            "svc_tasks",
+            service_name="svc",
+            broker_url=BROKER,
+            result_backend=BACKEND,
+            default_queue="svc_tasks",
             **LOG,
             extra_config={
                 "beat_schedule_filename": "/tmp/x",
@@ -164,17 +170,21 @@ class TestCallerOptionsMergeRatherThanReplace:
         """The factory hands out a copy. A shared dict would let one service's
         override leak into every app built afterwards in the same process."""
         create_celery_app(
-            "svc",
-            BROKER,
-            BACKEND,
-            "svc_tasks",
+            service_name="svc",
+            broker_url=BROKER,
+            result_backend=BACKEND,
+            default_queue="svc_tasks",
             **LOG,
             extra_config={"broker_transport_options": {"socket_keepalive": False}},
         )
         assert BROKER_TRANSPORT_OPTIONS["socket_keepalive"] is True
         assert (
             create_celery_app(
-                "other", BROKER, BACKEND, "other_tasks", **LOG
+                service_name="other",
+                broker_url=BROKER,
+                result_backend=BACKEND,
+                default_queue="other_tasks",
+                **LOG,
             ).conf.broker_transport_options["socket_keepalive"]
             is True
         )

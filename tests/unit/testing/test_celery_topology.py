@@ -7,7 +7,11 @@ silently reported nothing for the others.
 
 from __future__ import annotations
 
+import os
+
 import pytest
+from celery import Celery
+from celery._state import _set_task_join_will_block
 
 from tr_shared.celery.factory import create_celery_app
 from tr_shared.testing.celery_topology import (
@@ -17,6 +21,7 @@ from tr_shared.testing.celery_topology import (
     assert_every_route_matches_a_task,
     assert_expires_is_not_shorter_than_the_interval,
     assert_no_service_consumes_the_shared_queue,
+    assert_sends_open_no_result_subscription,
     assert_topology_is_readable,
     consumed_queues,
     start_command_file,
@@ -279,3 +284,65 @@ class TestBeatEntriesAreBounded:
             }
         )
         assert_expires_is_not_shorter_than_the_interval(celery_app)
+
+
+class TestSendsOpenNoResultSubscription:
+    SCHEDULE = {
+        "registered": {"task": "svc.registered", "schedule": 60},
+        "sent-by-name": {"task": "other.unregistered", "schedule": 60},
+    }
+
+    def with_schedule(self, celery_app):
+        ran = []
+
+        @celery_app.task(name="svc.registered", shared=False)
+        def registered():
+            ran.append(True)
+
+        celery_app.conf.beat_schedule = self.SCHEDULE
+        return celery_app, ran
+
+    def test_a_plain_celery_redis_app_is_rejected(self):
+        plain, _ = self.with_schedule(Celery("x", broker=BROKER, backend=BACKEND))
+
+        with pytest.raises(AssertionError, match="3 of 3 sends opened a result subscription"):
+            assert_sends_open_no_result_subscription(plain)
+
+    def test_an_app_the_environment_can_switch_back_on_is_rejected(self):
+        only_the_argument = Celery("x", broker=BROKER, backend="disabled://")
+
+        with pytest.raises(AssertionError, match="result subscription"):
+            assert_sends_open_no_result_subscription(only_the_argument)
+
+    def test_a_leftover_worker_flag_does_not_hide_the_leak(self, request):
+        request.addfinalizer(lambda: _set_task_join_will_block(False))
+        _set_task_join_will_block(True)
+
+        with pytest.raises(AssertionError, match="result subscription"):
+            assert_sends_open_no_result_subscription(Celery("x", broker=BROKER, backend=BACKEND))
+
+    @pytest.mark.parametrize("result_backend", [None, BACKEND])
+    def test_factory_apps_pass(self, result_backend):
+        celery_app, _ = self.with_schedule(app(result_backend=result_backend))
+
+        assert_sends_open_no_result_subscription(celery_app)
+
+    def test_no_real_task_runs_when_eager_mode_is_on(self):
+        celery_app, ran = self.with_schedule(app())
+        celery_app.conf.task_always_eager = True
+
+        assert_sends_open_no_result_subscription(celery_app)
+
+        assert ran == []
+        assert celery_app.conf.task_always_eager is True
+
+    def test_the_app_and_environment_are_left_as_found(self, monkeypatch):
+        monkeypatch.setenv("CELERY_RESULT_BACKEND", "cache+memory://")
+        celery_app = app(result_backend="cache+memory://")
+        backend, pool = celery_app.backend, celery_app.amqp._producer_pool
+
+        assert_sends_open_no_result_subscription(celery_app)
+
+        assert celery_app.backend is backend
+        assert celery_app.amqp._producer_pool is pool
+        assert os.environ["CELERY_RESULT_BACKEND"] == "cache+memory://"

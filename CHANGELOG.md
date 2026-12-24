@@ -5,6 +5,25 @@ All notable changes to tr-shared-lib will be documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.116.0] - 2026-12-25
+
+Celery results are off by default (plan `2026-12-25-celery-results-off-by-default.md`). A Redis result backend
+subscribes to the result channel of every task it sends and never reads the replies; on 2026-12-22 the resulting
+reconnect loop used up the Railway limit. Relocking stops this for every task sent through an app built with
+`create_celery_app`. It does not cover a `@shared_task` sent from a process that never imports that app: Celery then uses
+its own default app and stock Redis backend.
+
+### Changed
+- **Breaking:** `create_celery_app(result_backend=...)` is keyword-only and optional. Omitted, results are off, even when
+  `CELERY_RESULT_BACKEND` is set, and `result_expires` is `None`.
+- **Breaking:** with a `redis://` or `rediss://` `result_backend`, results are stored and read by id
+  (`AsyncResult(id).state` / `.result`). `.get()`, `.then()` and `group()` raise `NotImplementedError`.
+
+### Added
+- `tr_shared.celery.result_backend.ReadByIdRedisBackend`, the backend behind that behaviour.
+- `assert_sends_open_no_result_subscription(app)` in `tr_shared.testing`: fails when a beat entry or `send_task` opens a
+  result subscription.
+
 ## [0.115.0] - 2026-11-04
 
 Env-only config and hermetic tests (plan `2026-10-29-env-only-config-hermetic-tests.md`, tasks L1-L6). Breaking:
