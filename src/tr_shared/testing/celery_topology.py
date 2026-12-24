@@ -49,9 +49,11 @@ Usage, per service, under ``tests/architecture/``::
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, patch
 
 if TYPE_CHECKING:
     # `celery` is an optional extra and this module is imported eagerly by
@@ -309,3 +311,43 @@ def assert_expires_is_not_shorter_than_the_interval(app: Celery) -> None:
             f"{name}: expires={expires}s < schedule={schedule}s — discards work that "
             f"is still fresh."
         )
+
+
+def assert_sends_open_no_result_subscription(app: Celery) -> None:
+    """A Redis result backend subscribes to the result channel of every task it sends,
+    and the sender never reads Redis' replies. On 2026-12-22 the resulting reconnect
+    loop used up the Railway limit and stopped the fleet.
+
+    ``CELERY_RESULT_BACKEND`` is set here because Celery prefers it to the ``backend=``
+    argument: an app that is safe only without the variable is not safe on Railway.
+    """
+    from celery.backends.redis import ResultConsumer
+    from celery.beat import Scheduler
+
+    producer = MagicMock()
+    eager = app.conf.task_always_eager
+    app.conf.task_always_eager = False
+    try:
+        with (
+            patch.dict(os.environ, {"CELERY_RESULT_BACKEND": "redis://127.0.0.1:1/2"}),
+            patch.object(app.amqp, "_producer_pool", None),
+            patch.object(app, "_backend_cache", None),
+            patch.object(app._local, "backend", None, create=True),
+            patch("celery.backends.redis.task_join_will_block", return_value=False),
+            patch.object(ResultConsumer, "consume_from") as subscribe,
+        ):
+            scheduler = Scheduler(app, schedule={}, lazy=True)
+            scheduler.merge_inplace(app.conf.beat_schedule or {})
+            for entry in scheduler.schedule.values():
+                scheduler.apply_async(entry, producer=producer, advance=False)
+            app.send_task("tr_shared.result_subscription_probe", producer=producer)
+    finally:
+        app.conf.task_always_eager = eager
+
+    expected = len(app.conf.beat_schedule or {}) + 1
+    sent = producer.publish.call_count
+    assert sent == expected, f"expected {expected} sends, saw {sent}: this check proved nothing"
+    assert subscribe.call_count == 0, (
+        f"{subscribe.call_count} of {sent} sends opened a result subscription. Build the "
+        f"app with create_celery_app, and pass result_backend only to read results by id."
+    )

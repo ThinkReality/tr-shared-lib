@@ -12,7 +12,6 @@ Usage in any service (~10 lines instead of 45-111)::
     celery_app = create_celery_app(
         service_name=settings.SERVICE_NAME,
         broker_url=settings.CELERY_BROKER_URL,
-        result_backend=settings.CELERY_RESULT_BACKEND,
         default_queue="media_tasks",   # must appear in the worker's -Q list
         task_namespace="media",        # the prefix real task names already use
         task_modules=["app.tasks"],
@@ -92,6 +91,8 @@ BROKER_TRANSPORT_OPTIONS = {
     "socket_keepalive_options": TCP_KEEPALIVE_OPTIONS,
 }
 
+READ_BY_ID_BACKEND = "tr_shared.celery.result_backend:ReadByIdRedisBackend"
+
 
 def _dispose_inherited_engines(**_kwargs: object) -> None:
     dispose_engines_after_fork()
@@ -100,7 +101,6 @@ def _dispose_inherited_engines(**_kwargs: object) -> None:
 def create_celery_app(
     service_name: str,
     broker_url: str,
-    result_backend: str,
     default_queue: str,
     task_namespace: str | None = None,
     task_modules: list[str] | None = None,
@@ -114,6 +114,7 @@ def create_celery_app(
     *,
     log_level: str,
     log_format: str,
+    result_backend: str | None = None,
 ) -> Celery:
     """
     Create a pre-configured Celery application.
@@ -123,7 +124,6 @@ def create_celery_app(
             deliberately NOT used to derive queues or routes. It comes from
             ``SERVICE_NAME``, which Railway sets to a display label.
         broker_url: Redis URL for the Celery broker (DB 1).
-        result_backend: Redis URL for task results (DB 2).
         default_queue: Queue for tasks matching no route and declaring no
             ``queue=``. **Required, and it must appear in this service's worker
             ``-Q`` list.** Left to Celery's built-in default it is the literal
@@ -146,12 +146,22 @@ def create_celery_app(
         log_level: Level for the worker and beat logs. Required: without it a worker
             would start with Celery's own unstructured logging.
         log_format: ``json`` or ``text``. Required, for the same reason.
+        result_backend: Redis URL for task results (DB 2). Pass it only when the
+            service reads results by id with ``AsyncResult(id)``; ``.get()``,
+            ``.then()`` and ``group()`` then raise. Omitted, results are off.
     """
     _validate_name(default_queue, field="default_queue")
     if task_namespace is not None:
         _validate_name(task_namespace, field="task_namespace")
 
     app = Celery(service_name, broker=broker_url, backend=result_backend)
+    if result_backend is None:
+        app.backend_cls = "disabled://"
+    else:
+        app.loader.override_backends = {
+            "redis": READ_BY_ID_BACKEND,
+            "rediss": READ_BY_ID_BACKEND,
+        }
     connect_log_context(service_name=service_name, log_level=log_level, log_format=log_format)
 
     # Every prefork child starts with an empty connection pool — the engines it inherited
@@ -182,7 +192,7 @@ def create_celery_app(
         task_soft_time_limit=task_soft_time_limit,
         worker_prefetch_multiplier=worker_prefetch_multiplier,
         worker_disable_rate_limits=False,
-        result_expires=3600,
+        result_expires=None if result_backend is None else 3600,
         task_default_queue=default_queue,
         # No route at all when no namespace is given. The previous default derived
         # both pattern and queue from `service_name`, so a display-label
